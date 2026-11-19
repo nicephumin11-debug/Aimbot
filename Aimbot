@@ -1,0 +1,349 @@
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+
+local localPlayer = Players.LocalPlayer
+local camera = workspace.CurrentCamera
+
+-- ==========================================
+-- โหลด WindUI (ปรับเส้นทางตามที่ติดตั้งในโปรเจกต์)
+-- ==========================================
+local function loadWindUI()
+	local moduleScript = script:FindFirstChild("WindUI")
+		or game:GetService("ReplicatedStorage"):FindFirstChild("WindUI")
+
+	if moduleScript and moduleScript:IsA("ModuleScript") then
+		return require(moduleScript)
+	end
+
+	-- กรณีใช้ HttpGet ในสภาพแวดล้อมที่รองรับ
+	local ok, result = pcall(function()
+		return loadstring(game:HttpGet("https://github.com/Footagesus/WindUI/releases/latest/download/main.lua"))()
+	end)
+	if ok and result then
+		return result
+	end
+
+	warn("ไม่พบ WindUI กรุณาตรวจสอบการติดตั้ง ModuleScript หรือการเชื่อมต่อ")
+	return nil
+end
+
+-- ==========================================
+-- การตั้งค่าหลัก (Config)
+-- ==========================================
+local Config = {
+	AimEnabled = false,
+	AimKey = Enum.UserInputType.MouseButton2, -- กดคลิกขวาค้างเพื่อช่วยเล็ง
+	SnapSensitivity = 0.25,                   -- ความไวการดูด (0.05 - 1.0)
+	TargetPart = "Head",                      -- "Head" หรือ "HumanoidRootPart"
+
+	ShowFov = true,
+	FovRadius = 180,
+
+	ShowEsp = true,
+	ShowAllyEsp = true,
+	ColorAlly = Color3.fromRGB(0, 200, 255),          -- ฟ้า: พันธมิตร
+	ColorEnemyVisible = Color3.fromRGB(80, 255, 120), -- เขียว: ศัตรูที่มองเห็น
+	ColorEnemyBlocked = Color3.fromRGB(255, 75, 75),  -- แดง: ศัตรูที่ติดกำแพง
+}
+
+local isHoldingAimKey = false
+
+-- ==========================================
+-- ตรวจสอบพันธมิตรและสิ่งกีดขวาง
+-- ==========================================
+local function isAlly(otherPlayer)
+	if otherPlayer == localPlayer then
+		return true
+	end
+
+	if localPlayer.Team and otherPlayer.Team then
+		return localPlayer.Team == otherPlayer.Team
+	end
+
+	if localPlayer.Neutral == false and otherPlayer.Neutral == false then
+		if localPlayer.TeamColor == otherPlayer.TeamColor then
+			return true
+		end
+	end
+
+	local mySquad = localPlayer:GetAttribute("Squad")
+	local theirSquad = otherPlayer:GetAttribute("Squad")
+	if mySquad ~= nil and theirSquad ~= nil and mySquad == theirSquad then
+		return true
+	end
+
+	return false
+end
+
+local function isVisible(targetPart)
+	local origin = camera.CFrame.Position
+	local direction = targetPart.Position - origin
+
+	local raycastParams = RaycastParams.new()
+	raycastParams.FilterType = Enum.RaycastFilterType.Exclude
+
+	local filterList = {}
+	if localPlayer.Character then
+		table.insert(filterList, localPlayer.Character)
+	end
+	if targetPart.Parent then
+		table.insert(filterList, targetPart.Parent)
+	end
+	raycastParams.FilterDescendantsInstances = filterList
+
+	local result = workspace:Raycast(origin, direction, raycastParams)
+	return result == nil
+end
+
+-- ==========================================
+-- UI ของวง FOV และ ESP
+-- ==========================================
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = "CombatVisualOverlay"
+screenGui.ResetOnSpawn = false
+screenGui.IgnoreGuiInset = true
+screenGui.Parent = localPlayer:WaitForChild("PlayerGui")
+
+local fovCircle = Instance.new("Frame")
+fovCircle.Name = "FovCircle"
+fovCircle.AnchorPoint = Vector2.new(0.5, 0.5)
+fovCircle.BackgroundTransparency = 1
+fovCircle.Visible = Config.ShowFov
+fovCircle.Parent = screenGui
+
+local fovStroke = Instance.new("UIStroke")
+fovStroke.Color = Color3.fromRGB(0, 255, 170)
+fovStroke.Thickness = 1.5
+fovStroke.Transparency = 0.25
+fovStroke.Parent = fovCircle
+
+local fovCorner = Instance.new("UICorner")
+fovCorner.CornerRadius = UDim.new(1, 0)
+fovCorner.Parent = fovCircle
+
+local espElements = {}
+
+local function createEspForPlayer(player)
+	if player == localPlayer or espElements[player] then
+		return
+	end
+
+	local espFrame = Instance.new("Frame")
+	espFrame.Name = "ESP_" .. player.Name
+	espFrame.AnchorPoint = Vector2.new(0.5, 0)
+	espFrame.BackgroundTransparency = 1
+	espFrame.Visible = false
+	espFrame.Parent = screenGui
+
+	local label = Instance.new("TextLabel")
+	label.Size = UDim2.new(1, 0, 1, 0)
+	label.BackgroundTransparency = 1
+	label.TextColor3 = Config.ColorEnemyBlocked
+	label.TextStrokeTransparency = 0.25
+	label.Font = Enum.Font.GothamBold
+	label.TextSize = 13
+	label.Parent = espFrame
+
+	espElements[player] = { frame = espFrame, label = label }
+end
+
+local function removeEspForPlayer(player)
+	if espElements[player] then
+		espElements[player].frame:Destroy()
+		espElements[player] = nil
+	end
+end
+
+for _, player in ipairs(Players:GetPlayers()) do
+	createEspForPlayer(player)
+end
+Players.PlayerAdded:Connect(createEspForPlayer)
+Players.PlayerRemoving:Connect(removeEspForPlayer)
+
+-- ==========================================
+-- สร้างหน้าต่าง WindUI
+-- ==========================================
+local WindUI = loadWindUI()
+if WindUI then
+	local Window = WindUI:CreateWindow({
+		Title = "Combat & Visual Settings",
+		Author = "Game Dev Menu",
+		Size = UDim2.fromOffset(540, 410),
+		Theme = "Dark",
+	})
+
+	local AimTab = Window:Tab({
+		Title = "Aim Assist",
+		Icon = "crosshair",
+	})
+
+	local VisualTab = Window:Tab({
+		Title = "ESP & FOV",
+		Icon = "eye",
+	})
+
+	AimTab:Toggle({
+		Title = "Enable Aim Assist (Hold RMB)",
+		Default = Config.AimEnabled,
+		Callback = function(value)
+			Config.AimEnabled = value
+		end,
+	})
+
+	AimTab:Slider({
+		Title = "Snap Sensitivity",
+		Min = 0.05,
+		Max = 1.0,
+		Default = Config.SnapSensitivity,
+		Rounding = 2,
+		Callback = function(value)
+			Config.SnapSensitivity = tonumber(value) or Config.SnapSensitivity
+		end,
+	})
+
+	AimTab:Dropdown({
+		Title = "Target Body Part",
+		Values = { "Head", "HumanoidRootPart" },
+		Default = Config.TargetPart,
+		Callback = function(value)
+			Config.TargetPart = value
+		end,
+	})
+
+	VisualTab:Toggle({
+		Title = "Show FOV Circle",
+		Default = Config.ShowFov,
+		Callback = function(value)
+			Config.ShowFov = value
+		end,
+	})
+
+	VisualTab:Slider({
+		Title = "FOV Radius",
+		Min = 50,
+		Max = 500,
+		Default = Config.FovRadius,
+		Rounding = 0,
+		Callback = function(value)
+			Config.FovRadius = tonumber(value) or Config.FovRadius
+		end,
+	})
+
+	VisualTab:Toggle({
+		Title = "Show ESP",
+		Default = Config.ShowEsp,
+		Callback = function(value)
+			Config.ShowEsp = value
+		end,
+	})
+
+	VisualTab:Toggle({
+		Title = "Show Ally ESP",
+		Default = Config.ShowAllyEsp,
+		Callback = function(value)
+			Config.ShowAllyEsp = value
+		end,
+	})
+end
+
+-- ==========================================
+-- ลูปอัปเดตภาพและระบบช่วยเล็ง
+-- ==========================================
+local function updateVisuals(screenCenter)
+	fovCircle.Visible = Config.ShowFov
+	if Config.ShowFov then
+		local diameter = Config.FovRadius * 2
+		fovCircle.Size = UDim2.fromOffset(diameter, diameter)
+		fovCircle.Position = UDim2.fromOffset(screenCenter.X, screenCenter.Y)
+	end
+
+	local myRoot = localPlayer.Character and localPlayer.Character:FindFirstChild("HumanoidRootPart")
+
+	for player, ui in pairs(espElements) do
+		local char = player.Character
+		local root = char and char:FindFirstChild("HumanoidRootPart")
+		local aimPart = char and char:FindFirstChild(Config.TargetPart)
+		local humanoid = char and char:FindFirstChild("Humanoid")
+		local ally = isAlly(player)
+
+		if Config.ShowEsp and root and humanoid and humanoid.Health > 0 and (not ally or Config.ShowAllyEsp) then
+			local screenPos, onScreen = camera:WorldToViewportPoint(root.Position + Vector3.new(0, 2.2, 0))
+			if onScreen then
+				local distText = ""
+				if myRoot then
+					local studs = math.floor((root.Position - myRoot.Position).Magnitude)
+					distText = string.format(" [%d studs]", studs)
+				end
+
+				if ally then
+					ui.label.Text = "[พันธมิตร] " .. player.Name .. distText
+					ui.label.TextColor3 = Config.ColorAlly
+				else
+					local visible = aimPart and isVisible(aimPart) or false
+					ui.label.Text = player.Name .. distText
+					ui.label.TextColor3 = visible and Config.ColorEnemyVisible or Config.ColorEnemyBlocked
+				end
+
+				ui.frame.Size = UDim2.fromOffset(200, 24)
+				ui.frame.Position = UDim2.fromOffset(screenPos.X, screenPos.Y)
+				ui.frame.Visible = true
+			else
+				ui.frame.Visible = false
+			end
+		else
+			ui.frame.Visible = false
+		end
+	end
+end
+
+local function getBestTarget(screenCenter)
+	local bestPart = nil
+	local closestDist = Config.FovRadius
+
+	for _, player in ipairs(Players:GetPlayers()) do
+		if player ~= localPlayer and not isAlly(player) and player.Character then
+			local part = player.Character:FindFirstChild(Config.TargetPart)
+			local humanoid = player.Character:FindFirstChild("Humanoid")
+
+			if part and humanoid and humanoid.Health > 0 then
+				local screenPoint, onScreen = camera:WorldToViewportPoint(part.Position)
+				if onScreen then
+					local distFromCenter = (Vector2.new(screenPoint.X, screenPoint.Y) - screenCenter).Magnitude
+					if distFromCenter <= closestDist and isVisible(part) then
+						closestDist = distFromCenter
+						bestPart = part
+					end
+				end
+			end
+		end
+	end
+
+	return bestPart
+end
+
+UserInputService.InputBegan:Connect(function(input, gameProcessed)
+	if not gameProcessed and input.UserInputType == Config.AimKey then
+		isHoldingAimKey = true
+	end
+end)
+
+UserInputService.InputEnded:Connect(function(input)
+	if input.UserInputType == Config.AimKey then
+		isHoldingAimKey = false
+	end
+end)
+
+RunService.RenderStepped:Connect(function()
+	local screenCenter = Vector2.new(camera.ViewportSize.X / 2, camera.ViewportSize.Y / 2)
+	updateVisuals(screenCenter)
+
+	if Config.AimEnabled and isHoldingAimKey then
+		local target = getBestTarget(screenCenter)
+		if target then
+			local desiredCFrame = CFrame.new(camera.CFrame.Position, target.Position)
+			local alpha = math.clamp(Config.SnapSensitivity, 0.01, 1)
+			camera.CFrame = camera.CFrame:Lerp(desiredCFrame, alpha)
+		end
+	end
+end)
