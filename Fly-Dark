@@ -1,0 +1,664 @@
+-- Language: Luau (Roblox Executor), File: DarkHub_V4.lua, Target: Client (Delta)
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local VirtualUser = game:GetService("VirtualUser")
+local TeleportService = game:GetService("TeleportService")
+local HttpService = game:GetService("HttpService")
+local Lighting = game:GetService("Lighting")
+
+local player = Players.LocalPlayer
+local mouse = player:GetMouse()
+local camera = workspace.CurrentCamera
+
+local CONFIG = {
+	-- ใส่รหัส Asset ที่อัปโหลดบน Roblox เช่น "rbxassetid://1234567890" หรือใส่ลิงก์ตรงของรูปใน LogoUrl
+	LogoAssetId = "rbxassetid://0",
+	LocalImageFile = "Dark hub_2.jpg",
+	LogoUrl = "",
+
+	FlyEnabled = false,
+	FlySpeed = 120,
+	WalkSpeed = 100,
+	DefaultWalkSpeed = 16,
+	GodMode = false,
+	NoFallDamage = true,
+	NoclipEnabled = false,
+	NoclipCamera = true,
+	InfJumpEnabled = false,
+	JumpPower = 55,
+	FOV = 70,
+	AntiAfkEnabled = true,
+	ClickTpEnabled = false,
+	LowGraphicsEnabled = false,
+	FollowPlayerEnabled = false,
+	FollowDistance = 4.5,
+	SelectedPlayerName = "",
+	SavedWaypoint = nil :: CFrame?,
+	GuiVisible = true,
+	QuickButtonsVisible = true,
+	ToggleGuiKey = Enum.KeyCode.RightShift,
+}
+
+local function resolveLogoImage(): string
+	if typeof(getcustomasset) == "function" then
+		-- 1. ลองโหลดจากไฟล์ใน workspace ของ Delta ก่อน
+		if CONFIG.LocalImageFile ~= "" then
+			local okLocal, localUri = pcall(getcustomasset, CONFIG.LocalImageFile)
+			if okLocal and type(localUri) == "string" and localUri ~= "" then
+				return localUri
+			end
+		end
+
+		-- 2. ถ้าไม่มีไฟล์ในเครื่องแต่มี LogoUrl และมี writefile ให้ดาวน์โหลดเก็บเป็นไฟล์แล้วเรียก getcustomasset
+		if CONFIG.LogoUrl ~= "" and typeof(writefile) == "function" then
+			local cachedName = "darkhub_logo_cache.jpg"
+			local okDl, bytes = pcall(function()
+				return game:HttpGet(CONFIG.LogoUrl)
+			end)
+			if okDl and type(bytes) == "string" and #bytes > 100 then
+				local okWrite = pcall(writefile, cachedName, bytes)
+				if okWrite then
+					local okAsset, assetUri = pcall(getcustomasset, cachedName)
+					if okAsset and type(assetUri) == "string" and assetUri ~= "" then
+						return assetUri
+					end
+				end
+			end
+		end
+	end
+
+	return CONFIG.LogoAssetId
+end
+
+local LOGO_IMAGE = resolveLogoImage()
+local WIND_ICON = (LOGO_IMAGE ~= "" and LOGO_IMAGE ~= "rbxassetid://0") and LOGO_IMAGE or "zap"
+
+local flyAttachment: Attachment? = nil
+local linearVel: LinearVelocity? = nil
+local alignOri: AlignOrientation? = nil
+local savedCanCollide: { [BasePart]: boolean } = {}
+local savedMaterials: { [BasePart]: Enum.Material } = {}
+local savedCastShadow: { [BasePart]: boolean } = {}
+local speedToggleState = false
+
+local playerDropdown: any = nil
+local fallbackMainFrame: Frame? = nil
+local mobileToggleBtn: ImageButton? = nil
+local toggleStroke: UIStroke? = nil
+local quickFlyBtn: TextButton? = nil
+local quickNoclipBtn: TextButton? = nil
+local quickFrame: Frame? = nil
+local Window: any = nil
+
+local function getCharacterParts(char: Model?)
+	if not char then return nil, nil end
+	local hum = char:FindFirstChildOfClass("Humanoid")
+	local hrp = char:FindFirstChild("HumanoidRootPart") :: BasePart?
+	return hum, hrp
+end
+
+local function syncQuickButtons()
+	if quickFlyBtn then
+		quickFlyBtn.Text = CONFIG.FlyEnabled and "FLY: ON" or "FLY: OFF"
+		quickFlyBtn.BackgroundColor3 = CONFIG.FlyEnabled
+			and Color3.fromRGB(32, 110, 68)
+			or Color3.fromRGB(30, 32, 38)
+	end
+	if quickNoclipBtn then
+		quickNoclipBtn.Text = CONFIG.NoclipEnabled and "NOCLIP: ON" or "NOCLIP: OFF"
+		quickNoclipBtn.BackgroundColor3 = CONFIG.NoclipEnabled
+			and Color3.fromRGB(32, 95, 130)
+			or Color3.fromRGB(30, 32, 38)
+	end
+end
+
+local function clearFlyConstraints()
+	if linearVel then pcall(function() linearVel:Destroy() end) linearVel = nil end
+	if alignOri then pcall(function() alignOri:Destroy() end) alignOri = nil end
+	if flyAttachment then pcall(function() flyAttachment:Destroy() end) flyAttachment = nil end
+end
+
+local function setFly(state: boolean)
+	CONFIG.FlyEnabled = state
+	syncQuickButtons()
+	local hum, hrp = getCharacterParts(player.Character)
+	if not hum or not hrp then return end
+
+	clearFlyConstraints()
+
+	if state then
+		pcall(function()
+			hum:SetStateEnabled(Enum.HumanoidStateType.FallingDown, false)
+			hum:SetStateEnabled(Enum.HumanoidStateType.Ragdoll, false)
+			hum:SetStateEnabled(Enum.HumanoidStateType.PlatformStanding, false)
+			hum:ChangeState(Enum.HumanoidStateType.Physics)
+		end)
+		hrp.AssemblyLinearVelocity = Vector3.zero
+
+		local att = Instance.new("Attachment")
+		att.Name = "DarkHubFlyAttachment"
+		att.Parent = hrp
+		flyAttachment = att
+
+		local lv = Instance.new("LinearVelocity")
+		lv.Name = "DarkHubFlyLinearVelocity"
+		lv.Attachment0 = att
+		lv.MaxForce = math.huge
+		lv.VelocityConstraintMode = Enum.VelocityConstraintMode.Vector
+		lv.VectorVelocity = Vector3.zero
+		lv.Parent = hrp
+		linearVel = lv
+
+		local ao = Instance.new("AlignOrientation")
+		ao.Name = "DarkHubFlyAlignOrientation"
+		ao.Attachment0 = att
+		ao.Mode = Enum.OrientationAlignmentMode.OneAttachment
+		ao.MaxTorque = math.huge
+		ao.Responsiveness = 25
+		local lookAtPos = hrp.Position + (camera and camera.CFrame.LookVector or Vector3.zAxis)
+		ao.CFrame = CFrame.lookAt(hrp.Position, lookAtPos)
+		ao.Parent = hrp
+		alignOri = ao
+	else
+		clearFlyConstraints()
+		pcall(function()
+			hum:SetStateEnabled(Enum.HumanoidStateType.FallingDown, true)
+			hum:SetStateEnabled(Enum.HumanoidStateType.Ragdoll, true)
+			hum:SetStateEnabled(Enum.HumanoidStateType.PlatformStanding, true)
+			hum:ChangeState(Enum.HumanoidStateType.GettingUp)
+		end)
+	end
+end
+
+local function setNoclip(state: boolean)
+	CONFIG.NoclipEnabled = state
+	syncQuickButtons()
+	local char = player.Character
+	if not char then return end
+
+	if not state then
+		for part, prevCollide in pairs(savedCanCollide) do
+			if part and part.Parent then
+				part.CanCollide = prevCollide
+			end
+		end
+		table.clear(savedCanCollide)
+	end
+end
+
+local function applyNoclipStep(char: Model)
+	if not CONFIG.NoclipEnabled then return end
+	for _, obj in ipairs(char:GetDescendants()) do
+		if obj:IsA("BasePart") then
+			if savedCanCollide[obj] == nil then
+				savedCanCollide[obj] = obj.CanCollide
+			end
+			obj.CanCollide = false
+		end
+	end
+end
+
+local function applyNoFallStep(hum: Humanoid, hrp: BasePart)
+	if not CONFIG.NoFallDamage then return end
+	local state = hum:GetState()
+	if state == Enum.HumanoidStateType.Freefall and hrp.AssemblyLinearVelocity.Y < -55 then
+		hrp.AssemblyLinearVelocity = Vector3.new(
+			hrp.AssemblyLinearVelocity.X,
+			-20,
+			hrp.AssemblyLinearVelocity.Z
+		)
+	end
+end
+
+local function applyNoclipCamera(char: Model, hrp: BasePart)
+	if not (CONFIG.NoclipEnabled and CONFIG.NoclipCamera and camera) then return end
+	if camera.CameraType ~= Enum.CameraType.Custom then return end
+
+	local origin = hrp.Position + Vector3.new(0, 1.5, 0)
+	local desiredCFrame = camera.CFrame
+	local offsetVec = desiredCFrame.Position - origin
+	if offsetVec.Magnitude < 0.2 then return end
+
+	local rayParams = RaycastParams.new()
+	rayParams.FilterType = Enum.RaycastFilterType.Exclude
+	rayParams.FilterDescendantsInstances = { char }
+
+	local result = workspace:Raycast(origin, offsetVec, rayParams)
+	if result then
+		local safePos = result.Position - (offsetVec.Unit * 0.4)
+		camera.CFrame = CFrame.lookAt(safePos, safePos + desiredCFrame.LookVector)
+	end
+end
+
+local function setLowGraphics(state: boolean)
+	CONFIG.LowGraphicsEnabled = state
+	pcall(function()
+		Lighting.GlobalShadows = not state
+		for _, eff in ipairs(Lighting:GetChildren()) do
+			if eff:IsA("BloomEffect") or eff:IsA("BlurEffect") or eff:IsA("SunRaysEffect") or eff:IsA("DepthOfFieldEffect") then
+				eff.Enabled = not state
+			end
+		end
+	end)
+
+	if state then
+		for _, obj in ipairs(workspace:GetDescendants()) do
+			if obj:IsA("BasePart") then
+				if savedMaterials[obj] == nil then
+					savedMaterials[obj] = obj.Material
+				end
+				if savedCastShadow[obj] == nil then
+					savedCastShadow[obj] = obj.CastShadow
+				end
+				obj.Material = Enum.Material.SmoothPlastic
+				obj.CastShadow = false
+			elseif obj:IsA("ParticleEmitter") or obj:IsA("Trail") then
+				obj.Enabled = false
+			end
+		end
+	else
+		for part, mat in pairs(savedMaterials) do
+			if part and part.Parent then
+				part.Material = mat
+			end
+		end
+		for part, shadow in pairs(savedCastShadow) do
+			if part and part.Parent then
+				part.CastShadow = shadow
+			end
+		end
+		table.clear(savedMaterials)
+		table.clear(savedCastShadow)
+	end
+end
+
+local function setSpeed(state: boolean)
+	local hum = select(1, getCharacterParts(player.Character))
+	if hum then
+		hum.WalkSpeed = state and CONFIG.WalkSpeed or CONFIG.DefaultWalkSpeed
+	end
+end
+
+local function applyGodMode(char: Model?)
+	if not CONFIG.GodMode then return end
+	local hum = select(1, getCharacterParts(char))
+	if not hum then return end
+
+	pcall(function()
+		hum.MaxHealth = math.huge
+		hum.Health = math.huge
+		hum:SetStateEnabled(Enum.HumanoidStateType.Dead, false)
+	end)
+end
+
+local function resetCharacterNow()
+	local char = player.Character
+	local hum = select(1, getCharacterParts(char))
+	if hum then
+		pcall(function()
+			hum:SetStateEnabled(Enum.HumanoidStateType.Dead, true)
+			hum.Health = 0
+			hum:ChangeState(Enum.HumanoidStateType.Dead)
+		end)
+	end
+	if char then
+		pcall(function() char:BreakJoints() end)
+	end
+end
+
+local function getOtherPlayerNames(): { string }
+	local names = {}
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr ~= player then
+			table.insert(names, plr.Name)
+		end
+	end
+	table.sort(names)
+	return names
+end
+
+local function teleportToCFrame(destCFrame: CFrame)
+	local _, myHrp = getCharacterParts(player.Character)
+	if not myHrp then return end
+
+	myHrp.AssemblyLinearVelocity = Vector3.zero
+	myHrp.AssemblyAngularVelocity = Vector3.zero
+	if player.Character and player.Character.PrimaryPart then
+		player.Character:PivotTo(destCFrame)
+	else
+		myHrp.CFrame = destCFrame
+	end
+end
+
+local function teleportToPlayerName(targetName: string)
+	if targetName == "" then return end
+	local targetPlr = Players:FindFirstChild(targetName)
+	if not targetPlr then return end
+
+	local _, targetHrp = getCharacterParts(targetPlr.Character)
+	if not targetHrp then return end
+
+	teleportToCFrame(targetHrp.CFrame * CFrame.new(0, 1.5, 3.5))
+end
+
+local function followSelectedPlayerStep(myHum: Humanoid, myHrp: BasePart)
+	if not CONFIG.FollowPlayerEnabled or CONFIG.SelectedPlayerName == "" then return end
+	local targetPlr = Players:FindFirstChild(CONFIG.SelectedPlayerName)
+	if not targetPlr then return end
+
+	local _, targetHrp = getCharacterParts(targetPlr.Character)
+	if not targetHrp then return end
+
+	local goalPos = targetHrp.Position - (targetHrp.CFrame.LookVector * CONFIG.FollowDistance) + Vector3.new(0, 0.5, 0)
+	local dist = (goalPos - myHrp.Position).Magnitude
+
+	if dist > 45 then
+		teleportToCFrame(CFrame.lookAt(goalPos, targetHrp.Position))
+	elseif dist > 1.2 then
+		if CONFIG.FlyEnabled and linearVel then
+			local dir = (goalPos - myHrp.Position).Unit
+			linearVel.VectorVelocity = dir * math.min(CONFIG.FlySpeed, math.max(24, dist * 6))
+		else
+			myHum:MoveTo(goalPos)
+		end
+	end
+end
+
+local function saveCurrentWaypoint()
+	local _, myHrp = getCharacterParts(player.Character)
+	if myHrp then
+		CONFIG.SavedWaypoint = myHrp.CFrame
+	end
+end
+
+local function teleportToWaypoint()
+	if CONFIG.SavedWaypoint then
+		teleportToCFrame(CONFIG.SavedWaypoint)
+	end
+end
+
+local function rejoinServer()
+	pcall(function()
+		if #Players:GetPlayers() <= 1 then
+			player:Kick("กำลัง Rejoin...")
+			task.wait(0.2)
+			TeleportService:Teleport(game.PlaceId, player)
+		else
+			TeleportService:TeleportToPlaceInstance(game.PlaceId, game.JobId, player)
+		end
+	end)
+end
+
+local function serverHop()
+	pcall(function()
+		local url = string.format(
+			"https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Asc&limit=100",
+			game.PlaceId
+		)
+		local raw = game:HttpGet(url)
+		local decoded = HttpService:JSONDecode(raw)
+		if decoded and decoded.data then
+			for _, srv in ipairs(decoded.data) do
+				if srv.id ~= game.JobId and srv.playing < srv.maxPlayers then
+					TeleportService:TeleportToPlaceInstance(game.PlaceId, srv.id, player)
+					return
+				end
+			end
+		end
+		TeleportService:Teleport(game.PlaceId, player)
+	end)
+end
+
+local function syncMobileButtonState(visible: boolean)
+	if toggleStroke then
+		toggleStroke.Color = visible
+			and Color3.fromRGB(64, 175, 255)
+			or Color3.fromRGB(165, 55, 65)
+	end
+	if mobileToggleBtn then
+		mobileToggleBtn.ImageColor3 = visible
+			and Color3.fromRGB(255, 255, 255)
+			or Color3.fromRGB(130, 130, 140)
+	end
+end
+
+local function setGuiVisible(visible: boolean)
+	CONFIG.GuiVisible = visible
+	if Window then
+		if visible and Window.Open then
+			pcall(function() Window:Open() end)
+		elseif (not visible) and Window.Close then
+			pcall(function() Window:Close() end)
+		end
+	end
+	if fallbackMainFrame then
+		fallbackMainFrame.Visible = visible
+	end
+	syncMobileButtonState(visible)
+end
+
+local function getGuiParent(): Instance
+	local okCore, coreGui = pcall(function()
+		return game:GetService("CoreGui")
+	end)
+	if okCore and coreGui then
+		return coreGui
+	end
+	return player:FindFirstChildOfClass("PlayerGui") or player:WaitForChild("PlayerGui")
+end
+
+local function createOverlayControls()
+	local parentGui = getGuiParent()
+	local old = parentGui:FindFirstChild("DarkHubOverlayControls")
+	if old then old:Destroy() end
+
+	local sg = Instance.new("ScreenGui")
+	sg.Name = "DarkHubOverlayControls"
+	sg.ResetOnSpawn = false
+	sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+	pcall(function() sg.Parent = parentGui end)
+	if not sg.Parent then
+		sg.Parent = player:WaitForChild("PlayerGui")
+	end
+
+	local imgBtn = Instance.new("ImageButton")
+	imgBtn.Name = "DarkHubLogoToggle"
+	imgBtn.Size = UDim2.fromOffset(68, 68)
+	imgBtn.Position = UDim2.new(0.18, 0, 0.34, 0)
+	imgBtn.BackgroundColor3 = Color3.fromRGB(12, 18, 32)
+	imgBtn.Image = LOGO_IMAGE
+	imgBtn.ScaleType = Enum.ScaleType.Crop
+	imgBtn.AutoButtonColor = true
+	imgBtn.Active = true
+	imgBtn.Draggable = true
+	imgBtn.Parent = sg
+	mobileToggleBtn = imgBtn
+
+	-- ป้ายตัวอักษรสำรองด้านในปุ่มกรณีรูปยังไม่โหลดขึ้น
+	local fallbackTag = Instance.new("TextLabel")
+	fallbackTag.Name = "FallbackTag"
+	fallbackTag.Size = UDim2.fromScale(1, 1)
+	fallbackTag.BackgroundTransparency = 1
+	fallbackTag.Text = "D"
+	fallbackTag.TextColor3 = Color3.fromRGB(120, 205, 255)
+	fallbackTag.Font = Enum.Font.GothamBlack
+	fallbackTag.TextSize = 24
+	fallbackTag.ZIndex = 0
+	fallbackTag.Parent = imgBtn
+
+	imgBtn.ZIndex = 2
+
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(1, 0)
+	corner.Parent = imgBtn
+
+	local stroke = Instance.new("UIStroke")
+	stroke.Color = Color3.fromRGB(64, 175, 255)
+	stroke.Thickness = 2
+	stroke.Parent = imgBtn
+	toggleStroke = stroke
+
+	imgBtn.MouseButton1Click:Connect(function()
+		setGuiVisible(not CONFIG.GuiVisible)
+	end)
+
+	local qFrame = Instance.new("Frame")
+	qFrame.Name = "QuickActionPanel"
+	qFrame.Size = UDim2.fromOffset(118, 78)
+	qFrame.Position = UDim2.new(0.26, 0, 0.35, 0)
+	qFrame.BackgroundTransparency = 1
+	qFrame.Active = true
+	qFrame.Draggable = true
+	qFrame.Visible = CONFIG.QuickButtonsVisible
+	qFrame.Parent = sg
+	quickFrame = qFrame
+
+	local layout = Instance.new("UIListLayout")
+	layout.Padding = UDim.new(0, 6)
+	layout.Parent = qFrame
+
+	local function makeQuickBtn(name: string, text: string, onClick: () -> ()): TextButton
+		local qb = Instance.new("TextButton")
+		qb.Name = name
+		qb.Size = UDim2.fromOffset(118, 35)
+		qb.BackgroundColor3 = Color3.fromRGB(24, 34, 48)
+		qb.TextColor3 = Color3.fromRGB(245, 250, 255)
+		qb.Text = text
+		qb.Font = Enum.Font.GothamBold
+		qb.TextSize = 11
+		qb.Parent = qFrame
+
+		local c = Instance.new("UICorner")
+		c.CornerRadius = UDim.new(0, 8)
+		c.Parent = qb
+
+		local s = Instance.new("UIStroke")
+		s.Color = Color3.fromRGB(70, 145, 210)
+		s.Thickness = 1.2
+		s.Parent = qb
+
+		qb.MouseButton1Click:Connect(onClick)
+		return qb
+	end
+
+	quickFlyBtn = makeQuickBtn("QuickFly", "FLY: OFF", function()
+		setFly(not CONFIG.FlyEnabled)
+	end)
+
+	quickNoclipBtn = makeQuickBtn("QuickNoclip", "NOCLIP: OFF", function()
+		setNoclip(not CONFIG.NoclipEnabled)
+	end)
+
+	syncQuickButtons()
+	syncMobileButtonState(CONFIG.GuiVisible)
+end
+
+local function createFallbackGui()
+	local parentGui = getGuiParent()
+	local old = parentGui:FindFirstChild("DarkHubFallbackMenu")
+	if old then old:Destroy() end
+
+	local sg = Instance.new("ScreenGui")
+	sg.Name = "DarkHubFallbackMenu"
+	sg.ResetOnSpawn = false
+	sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+	pcall(function() sg.Parent = parentGui end)
+	if not sg.Parent then
+		sg.Parent = player:WaitForChild("PlayerGui")
+	end
+
+	local frame = Instance.new("Frame")
+	frame.Size = UDim2.fromOffset(260, 430)
+	frame.Position = UDim2.new(0.5, -130, 0.5, -215)
+	frame.BackgroundColor3 = Color3.fromRGB(20, 20, 24)
+	frame.BorderSizePixel = 0
+	frame.Active = true
+	frame.Draggable = true
+	frame.Visible = CONFIG.GuiVisible
+	frame.Parent = sg
+	fallbackMainFrame = frame
+
+	local list = Instance.new("UIListLayout")
+	list.Padding = UDim.new(0, 5)
+	list.Parent = frame
+
+	local function makeBtn(label: string, onClick: () -> ())
+		local b = Instance.new("TextButton")
+		b.Size = UDim2.new(1, -16, 0, 28)
+		b.Position = UDim2.fromOffset(8, 0)
+		b.BackgroundColor3 = Color3.fromRGB(36, 36, 44)
+		b.TextColor3 = Color3.fromRGB(255, 255, 255)
+		b.Font = Enum.Font.GothamBold
+		b.TextSize = 11
+		b.Text = label
+		b.Parent = frame
+		b.MouseButton1Click:Connect(onClick)
+	end
+
+	makeBtn("Toggle Fly", function() setFly(not CONFIG.FlyEnabled) end)
+	makeBtn("Toggle Speed", function()
+		speedToggleState = not speedToggleState
+		setSpeed(speedToggleState)
+	end)
+	makeBtn("Toggle Noclip", function() setNoclip(not CONFIG.NoclipEnabled) end)
+	makeBtn("Toggle InfJump", function() CONFIG.InfJumpEnabled = not CONFIG.InfJumpEnabled end)
+	makeBtn("Toggle God", function()
+		CONFIG.GodMode = not CONFIG.GodMode
+		if CONFIG.GodMode then applyGodMode(player.Character) end
+	end)
+	makeBtn("Toggle ClickTP", function() CONFIG.ClickTpEnabled = not CONFIG.ClickTpEnabled end)
+	makeBtn("Toggle LowGFX", function() setLowGraphics(not CONFIG.LowGraphicsEnabled) end)
+	makeBtn("Toggle Follow", function() CONFIG.FollowPlayerEnabled = not CONFIG.FollowPlayerEnabled end)
+	makeBtn("Save Waypoint", saveCurrentWaypoint)
+	makeBtn("TP Waypoint", teleportToWaypoint)
+	makeBtn("TP Nearest Player", function()
+		local names = getOtherPlayerNames()
+		if names[1] then teleportToPlayerName(names[1]) end
+	end)
+	makeBtn("Reset Character", resetCharacterNow)
+	makeBtn("Rejoin Server", rejoinServer)
+	makeBtn("Server Hop", serverHop)
+end
+
+local function refreshPlayerDropdown()
+	local names = getOtherPlayerNames()
+	if CONFIG.SelectedPlayerName == "" or not table.find(names, CONFIG.SelectedPlayerName) then
+		CONFIG.SelectedPlayerName = names[1] or ""
+	end
+	if playerDropdown then
+		pcall(function()
+			if playerDropdown.Refresh then
+				playerDropdown:Refresh(names, CONFIG.SelectedPlayerName)
+			elseif playerDropdown.SetValues then
+				playerDropdown:SetValues(names)
+			end
+		end)
+	end
+end
+
+local function initWindUi()
+	local okFetch, body = pcall(function()
+		return game:HttpGet("https://github.com/Footagesus/WindUI/releases/latest/download/main.lua")
+	end)
+	if not okFetch or type(body) ~= "string" or #body < 100 then
+		return false
+	end
+
+	local okFn, fnOrErr = pcall(loadstring, body)
+	if not okFn or type(fnOrErr) ~= "function" then
+		return false
+	end
+
+	local okLib, lib = pcall(fnOrErr)
+	if not okLib or type(lib) ~= "table" or not lib.CreateWindow then
+		return false
+	end
+
+	local okWin, win = pcall(function()
+		local vp = camera and camera.ViewportSize or Vector2.new(1280, 720)
+		local isMobile = UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled
+		local w = isMobile and math.clamp(vp.X * 0.88, 300, 460) or math.clamp(vp.X * 0.45, 480, 640)
+		local h = isMobile and math.clamp(vp.Y * 0.72, 240, 360) or math.clamp(vp.Y * 0.55, 320, 440)
+		return lib:CreateWindow({
+			Ti
